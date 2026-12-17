@@ -4,7 +4,7 @@
 //! - We delete the bootloader entry but fail to delete image
 //! - We delete bootloader + image but fail to delete the state/unreferenced objects etc
 
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
 use bootc_utils::journal_ids::COMPOSEFS_GC_JOURNAL_ID;
@@ -453,28 +453,46 @@ fn gc_uki_artifacts(
                 continue;
             }
 
-            // Get file size before removing
-            match statat(&objects_dir, path.as_ref(), AtFlags::empty()) {
-                Ok(stat) => {
-                    result.objects_bytes += stat.st_size as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!("Object {} not found... skipping", path.display());
-                    continue;
-                }
-                Err(e) => Err(e).with_context(|| format!("statat {} failed", path.display()))?,
-            }
+            let Some(object_bytes) = unlink_uki_object(&objects_dir, path.as_ref())? else {
+                continue;
+            };
 
+            result.objects_bytes += object_bytes;
             result.objects_removed += 1;
-
-            unlinkat(&objects_dir, path.as_ref(), AtFlags::empty())
-                .with_context(|| format!("Unlinking (from bootc) object {path:?}"))?;
         }
     }
 
     flock(booted_cfs.repo.repo_fd(), FlockOperation::Unlock).context("repository unlock failed")?;
 
     Ok(result)
+}
+
+/// Remove one UKI artifact and return its size when it was actually removed.
+///
+/// The object may disappear between `statat()` and `unlinkat()` when another
+/// cleanup worker races with this GC pass. Treat that case as an idempotent
+/// no-op, and only update GC counters after a successful unlink.
+fn unlink_uki_object(objects_dir: &Dir, path: &Path) -> Result<Option<u64>> {
+    let object_bytes = match statat(objects_dir, path, AtFlags::empty()) {
+        Ok(stat) => stat.st_size as u64,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("Object {} not found... skipping", path.display());
+            return Ok(None);
+        }
+        Err(e) => Err(e).with_context(|| format!("statat {} failed", path.display()))?,
+    };
+
+    match unlinkat(objects_dir, path, AtFlags::empty()) {
+        Ok(()) => Ok(Some(object_bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(
+                "Object {} disappeared before unlink... skipping",
+                path.display()
+            );
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("Unlinking (from bootc) object {path:?}"))?,
+    }
 }
 
 /// 1. List all bootloader entries
@@ -869,6 +887,28 @@ mod tests {
             format!("{path}/{digest}.origin"),
             "[boot]\nboot_type=aboot\ndigest=boot-digest\n",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_uki_object_is_idempotent() -> Result<()> {
+        let root = tempdir(ambient_authority())?;
+        root.create_dir("objects")?;
+        let objects = root.open_dir("objects")?;
+
+        assert_eq!(unlink_uki_object(&objects, Path::new("missing"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_uki_object_reports_size() -> Result<()> {
+        let root = tempdir(ambient_authority())?;
+        root.create_dir("objects")?;
+        let objects = root.open_dir("objects")?;
+        objects.atomic_write("present", "abc")?;
+
+        assert_eq!(unlink_uki_object(&objects, Path::new("present"))?, Some(3));
+        assert!(!objects.try_exists("present")?);
         Ok(())
     }
 
